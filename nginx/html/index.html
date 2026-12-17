@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<!--
+  文件：index.html
+  存放路径：nginx/html/index.html
+
+  作用：前端的占位页面，仅用于验证 Nginx 能正常提供静态文件，不含任何业务功能。
+  使用方法：前端项目执行 npm run build 后，把 dist 目录下的全部内容复制到 nginx/html 目录，
+            覆盖本文件即可，docker-compose.yml 不需要修改。
+-->
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>前端部署示例</title>
+    <style>
+        body { font-family: sans-serif; max-width: 640px; margin: 80px auto; padding: 0 20px; line-height: 1.8; }
+        code { background: #f2f2f2; padding: 2px 6px; }
+    </style>
+</head>
+<body>
+    <h1>前端页面部署成功</h1>
+    <p>本页面由 Nginx 容器提供，说明前端静态文件已正确挂载并可访问。</p>
+    <p>把前端项目构建产物（<code>dist</code> 目录下的内容）放到 <code>nginx/html</code> 目录，刷新浏览器即可看到你的页面。</p>
+</body>
+</html>

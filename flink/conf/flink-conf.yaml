@@ -1,0 +1,44 @@
+# =============================================================================
+# 文件：flink-conf.yaml
+# 存放路径：flink/conf/flink-conf.yaml
+#
+# 作用：Flink 集群配置。由 flink/Dockerfile 中的 COPY 指令复制到
+#       /opt/flink/conf/flink-conf.yaml，JobManager 与 TaskManager 共用。
+# 注意：JobManager 与 TaskManager 是两个独立容器，所有通过"主机名"互相访问的地址
+#       都必须写 docker-compose.yml 中的服务名，而不是 localhost。
+# =============================================================================
+
+# ---------- 集群通信 ----------
+# JobManager 的地址。TaskManager 根据该地址注册到 JobManager。
+# flink-jobmanager 是 docker-compose.yml 中的服务名，由 Docker 网络解析为容器 IP
+jobmanager.rpc.address: flink-jobmanager
+# JobManager 的 RPC 端口
+jobmanager.rpc.port: 6123
+
+# ---------- JobManager ----------
+# JobManager 可用内存（含堆内存与堆外内存），教学环境设小以节省资源
+jobmanager.memory.process.size: 1024m
+# 历史执行记录保留数量，用于在 Web UI 中查看已完成的任务
+jobmanager.archive.fs.dir: file:///opt/flink/data/completed-jobs
+
+# ---------- TaskManager ----------
+# TaskManager 可用内存
+taskmanager.memory.process.size: 1024m
+# TaskManager 的任务槽位数，决定单个 TaskManager 可同时运行多少个并行任务
+taskmanager.numberOfTaskSlots: 2
+# 任务的默认并行度
+parallelism.default: 1
+
+# ---------- Web UI ----------
+rest.address: flink-jobmanager
+# Web UI 端口，docker-compose.yml 中映射到宿主机的 8081 端口
+rest.port: 8081
+
+# ---------- 状态持久化 ----------
+# checkpoint（自动状态快照）的存储目录，挂载了 flink-data 数据卷
+state.checkpoints.dir: file:///opt/flink/data/checkpoints
+# savepoint（手动状态快照）的存储目录
+state.savepoints.dir: file:///opt/flink/data/savepoints
+# checkpoint 存储方式：jobmanager 表示存在 JobManager 内存中，仅适合测试；
+# 实际生产环境应配置为文件系统或 RocksDB
+state.backend: hashmap

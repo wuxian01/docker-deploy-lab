@@ -1,0 +1,335 @@
+# =============================================================================
+# 文件：docker-compose.yml
+# 存放路径：项目根目录（与 .env 同级）
+#
+# 作用：声明整套环境中所有服务如何"构建"和"运行"。
+#       每个服务 = 一个容器。
+# 执行：docker compose up -d --wait   （在项目根目录执行）
+#
+# 构建方式说明：
+#   只有 Java 用 build（需要把 Jar 包复制进镜像）；
+#   所有中间件（MySQL、Redis、Kafka、ClickHouse、Flink）直接使用 image 引用官方镜像，不做任何定制构建；
+#   前端使用官方 Nginx 镜像，把构建好的静态文件以目录挂载的方式提供给 Nginx，同样不需要构建。
+# =============================================================================
+
+# name：项目名称。Compose 会用它作为容器、网络、数据卷的默认前缀
+name: docker-deploy-lab
+
+# -----------------------------------------------------------------------------
+# services：服务声明区。每个一级键（mysql、redis...）都是一个服务，启动为一个独立容器。
+# -----------------------------------------------------------------------------
+services:
+
+  # ===========================================================================
+  # 服务一：MySQL（基础组件）—— 直接使用官方镜像
+  # ===========================================================================
+  mysql:
+    # image：直接引用 Docker Hub 官方镜像，格式为"镜像名:版本号"，启动时自动拉取。
+    image: mysql:8.0
+    container_name: lab-mysql
+    # restart：除非手动 stop，否则容器异常退出或 Docker 重启后自动拉起。
+    restart: unless-stopped
+    # environment：注入容器内的环境变量。
+    #   以 MYSQL_ 开头的变量是官方镜像"识别"的初始化参数，只在数据目录为空
+    #   （首次启动）时生效。${变量名} 的值来自同目录的 .env 文件。
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}   # root 用户密码
+      MYSQL_DATABASE: ${MYSQL_DATABASE}              # 首次启动时自动创建的数据库
+      MYSQL_USER: ${MYSQL_USER}                      # 首次启动时自动创建的普通用户
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}              # 普通用户的密码
+    # command：覆盖镜像的默认启动命令，通过启动参数设置字符集和缓冲池大小（无需配置文件）。
+    #   mysqld                              MySQL 服务端程序的启动命令
+    #   --character-set-server               服务器默认字符集，可完整存储中文
+    #   --collation-server                  字符集的排序规则
+    #   --innodb-buffer-pool-size            InnoDB 缓冲池大小，用于缓存数据和索引
+    command:
+      - mysqld
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_general_ci
+      - --innodb-buffer-pool-size=256M
+    # ports："宿主机端口:容器端口"。把容器内的 3306 映射到宿主机，
+    #        在宿主机上用客户端工具连接 127.0.0.1:3306 即可访问。
+    #        宿主机端口可在 .env 中通过 MYSQL_PORT 修改，避免与本机已装的 MySQL 冲突。
+    ports:
+      - "${MYSQL_PORT:-3306}:3306"
+    # volumes：挂载。本服务有两项：
+    #   第一项：命名卷 mysql-data 挂到 MySQL 的数据目录，容器被删除后数据仍保存在卷中。
+    #   第二项：把本机的 mysql/initdb 目录挂到容器内的初始化目录，
+    #           首次启动时官方镜像会自动执行该目录下的 SQL 文件。:ro 表示容器内只读。
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./mysql/initdb:/docker-entrypoint-initdb.d:ro
+    # networks：加入 backend 网络。同一网络内的容器可直接用服务名互相访问，
+    #           例如 Java 服务连接数据库时写 mysql:3306 即可（服务名即主机名）。
+    networks:
+      - backend
+    # healthcheck：健康检查。定期执行 test 命令，返回 0 视为健康。
+    #   只有本服务变为 healthy，依赖它的服务才会继续启动。
+    #   test 中的 $$ 是转义符，表示让容器内的 shell 展开 $MYSQL_ROOT_PASSWORD，
+    #   而不是由 Compose 在本机替换。
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 10s       # 每 10 秒检查一次
+      timeout: 5s         # 单次检查超过 5 秒视为失败
+      retries: 10         # 连续失败 10 次才标记为 unhealthy
+      start_period: 30s    # 启动后 30 秒内失败不计入重试次数
+
+  # ===========================================================================
+  # 服务二：Redis（基础组件）—— 直接使用官方镜像
+  # ===========================================================================
+  redis:
+    # image：直接引用 Docker Hub 官方镜像，格式为"镜像名:版本号"。
+    #        没有写 build，所以不会构建，启动时自动拉取。
+    image: redis:7.2
+    container_name: lab-redis
+    restart: unless-stopped
+    environment:
+      # 密码通过环境变量传入，供 healthcheck 使用。
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    # redis-data：命名卷，挂到 Redis 的数据目录 /data，保存持久化文件。
+    volumes:
+      - redis-data:/data
+    networks:
+      - backend
+    # command：覆盖镜像的默认启动命令，通过命令行参数完成配置（无需配置文件）。
+    #   --appendonly yes   开启 AOF 持久化，容器重启后数据可恢复
+    #   --requirepass      设置访问密码
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD}"]
+    healthcheck:
+      # 用密码执行 PING，返回 PONG 视为健康。
+      test: ["CMD-SHELL", "redis-cli -a $$REDIS_PASSWORD --no-auth-warning ping | grep PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  # ===========================================================================
+  # 服务三：Kafka（基础组件）—— 直接使用 Apache 官方镜像，KRaft 单节点，无需 ZooKeeper
+  # ===========================================================================
+  kafka:
+    image: apache/kafka:3.7.0
+    container_name: lab-kafka
+    restart: unless-stopped
+    environment:
+      # 官方镜像会把所有以 KAFKA_ 开头的环境变量转换成 broker 配置项
+      # （例如 KAFKA_NODE_ID 对应配置项 node.id）。
+      KAFKA_NODE_ID: 1                                   # 本节点在集群中的编号
+      KAFKA_PROCESS_ROLES: broker,controller             # 单节点同时承担 broker 与 controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093      # controller 选举节点列表
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER       # controller 间通信使用的监听器名称
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:9094
+      # 监听器说明：
+      #   PLAINTEXT  9092：容器网络内部通信用（其他容器连接 kafka:9092）
+      #   CONTROLLER 9093：KRaft 协议内部使用
+      #   EXTERNAL   9094：宿主机访问用（映射到宿主机 9094 端口）
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://localhost:9094
+      # advertised（对外公布）地址必须按访问方区分：
+      #   容器内的服务 -> 通过服务名 kafka 访问；宿主机工具 -> 通过 localhost 访问。
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT       # 节点间通信使用的监听器
+      KAFKA_LOG_DIRS: /var/lib/kafka/data              # 消息日志（数据）存放目录
+      # 单节点教学环境，副本数只能为 1（生产环境应大于 1 以保证高可用）
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    ports:
+      - "${KAFKA_PORT:-9094}:9094"
+    # kafka-data：命名卷，保存 Kafka 的消息日志，容器重建后主题和消息不丢失。
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    networks:
+      - backend
+    healthcheck:
+      # 用 Kafka 自带脚本查询主题列表，命令成功说明 broker 已可对外提供服务。
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 60s    # Kafka 启动较慢，宽限期设长一些
+
+  # ===========================================================================
+  # 服务四：ClickHouse（基础组件，列式数据库）—— 直接使用官方镜像
+  # ===========================================================================
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8
+    container_name: lab-clickhouse
+    restart: unless-stopped
+    environment:
+      # 以下三个变量是官方镜像"识别"的初始化参数，只在数据目录为空（首次启动）时生效。
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER}             # 管理员用户名
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}     # 管理员密码
+      CLICKHOUSE_DB: ${CLICKHOUSE_DB}                 # 首次启动时自动创建的数据库
+    ports:
+      # 8123 是 ClickHouse 的 HTTP 接口端口，浏览器和客户端工具都通过它访问。
+      # 9000 是原生 TCP 协议端口，未映射到宿主机；容器内的服务可用 clickhouse:9000 访问。
+      - "${CLICKHOUSE_PORT:-8123}:8123"
+    # clickhouse-data：命名卷，保存 ClickHouse 的数据文件。
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+    # ulimits：提高容器内可打开的文件数上限。ClickHouse 需要同时打开大量数据文件，
+    #   默认值偏低时会在日志中报警告，官方文档建议设为 262144。
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    networks:
+      - backend
+    healthcheck:
+      # 用 bash 测试 HTTP 接口端口 8123 是否可连通。
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8123'"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # ===========================================================================
+  # 服务五：Flink JobManager（Flink 主节点，负责调度与 Web 控制台）—— 直接使用官方镜像
+  # ===========================================================================
+  flink-jobmanager:
+    image: flink:1.17-scala_2.12-java11
+    container_name: lab-flink-jobmanager
+    restart: unless-stopped
+    # command：官方镜像的入口脚本根据参数决定角色：jobmanager = 主节点。
+    command: jobmanager
+    environment:
+      # FLINK_PROPERTIES：官方镜像约定，这里写的每一行都会追加到 Flink 配置中。
+      #   使用它可以覆盖配置，不需要自己制作带配置文件的镜像。
+      FLINK_PROPERTIES: |
+        jobmanager.memory.process.size: 1024m
+        rest.port: 8081
+    ports:
+      # 8081 是 Flink Web UI，浏览器访问 http://localhost:8081
+      - "${FLINK_PORT:-8081}:8081"
+    networks:
+      - backend
+    healthcheck:
+      # 不依赖 curl，直接用 bash 测试 8081 端口是否可连通。
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8081'"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+
+  # ===========================================================================
+  # 服务六：Flink TaskManager（Flink 工作节点，实际执行计算任务）—— 直接使用官方镜像
+  # ===========================================================================
+  flink-taskmanager:
+    # 与 JobManager 使用同一个官方镜像，只是启动参数（角色）不同。
+    image: flink:1.17-scala_2.12-java11
+    container_name: lab-flink-taskmanager
+    restart: unless-stopped
+    command: taskmanager
+    environment:
+      # jobmanager.rpc.address 必须写 JobManager 的服务名（而不是 localhost），
+      # TaskManager 通过该地址注册到 JobManager。
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        taskmanager.memory.process.size: 1024m
+        taskmanager.numberOfTaskSlots: 2
+    networks:
+      - backend
+    # 依赖关系：TaskManager 必须等 JobManager 健康后再启动，否则会反复连接失败。
+    depends_on:
+      flink-jobmanager:
+        condition: service_healthy
+
+  # ===========================================================================
+  # 服务七：Java 应用（通用 JDK 运行环境示例，不含任何业务代码）
+  # ===========================================================================
+  java-app:
+    build:
+      context: ./java
+      dockerfile: Dockerfile
+    image: lab/java-app:1.0
+    container_name: lab-java-app
+    restart: unless-stopped
+    environment:
+      # JVM 参数：通过 JAVA_OPTS 传入，Dockerfile 的启动命令中会引用它。
+      JAVA_OPTS: ${JAVA_OPTS}
+      # ---- 以下变量演示"依赖组件地址通过环境变量注入"的通用做法 ----
+      # 主机名直接写服务名（mysql / redis / kafka），由 Compose 网络负责解析。
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_DATABASE: ${MYSQL_DATABASE}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      CLICKHOUSE_HOST: clickhouse
+      FLINK_REST_ADDRESS: http://flink-jobmanager:8081
+    ports:
+      - "${JAVA_PORT:-8080}:8080"
+    networks:
+      - backend
+    # 依赖关系：确保基础组件"就绪"后再启动 Java 服务。
+    #   condition: service_healthy → 等各基础组件的 healthcheck 通过。
+    #   仅用 depends_on 而不写 condition 时，只保证"启动顺序"而不保证"服务可用"。
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      flink-jobmanager:
+        condition: service_healthy
+    healthcheck:
+      # 用 bash 测试 8080 端口是否可连通（占位程序启动后监听 8080）。
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080'"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # ===========================================================================
+  # 服务八：Nginx（前端静态页面服务）—— 直接使用官方镜像
+  # ===========================================================================
+  nginx:
+    # 官方 Nginx 镜像。alpine 表示基于体积很小的 Alpine Linux，镜像更小
+    image: nginx:1.26-alpine
+    container_name: lab-nginx
+    restart: unless-stopped
+    ports:
+      # 把容器内的 80 端口映射到宿主机，浏览器访问 http://localhost 即可打开页面。
+      # 宿主机 80 端口容易被占用，可在 .env 中通过 NGINX_PORT 改成其他端口（如 8088）
+      - "${NGINX_PORT:-80}:80"
+    volumes:
+      # 把本机的 nginx/html 目录挂载到 Nginx 默认的网站根目录。
+      # 前端项目执行 npm run build 后得到的 dist 目录里的内容，全部放到 nginx/html 下即可。
+      # :ro 表示容器内对该目录只读，Nginx 不会修改这些文件
+      - ./nginx/html:/usr/share/nginx/html:ro
+    networks:
+      - backend
+    # 依赖关系：前端页面通常要调用后端接口，所以等 Java 服务就绪后再启动
+    depends_on:
+      java-app:
+        condition: service_healthy
+    healthcheck:
+      # 访问首页，能正常返回说明 Nginx 已启动
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/ || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+# -----------------------------------------------------------------------------
+# networks：自定义网络。
+#   driver: bridge 表示桥接网络，容器间通过服务名互相访问。
+# -----------------------------------------------------------------------------
+networks:
+  backend:
+    driver: bridge
+
+# -----------------------------------------------------------------------------
+# volumes：声明上面各服务用到的命名卷。
+#   执行 docker compose down 不会删除数据卷；只有 docker compose down -v 才会删除。
+# -----------------------------------------------------------------------------
+volumes:
+  mysql-data:
+  redis-data:
+  kafka-data:
+  clickhouse-data:
